@@ -1,6 +1,6 @@
 """
 The load balancer refuses a request without the key, a compressed body and an oversized one before reading it into
-memory, and forwards everything else unchanged.
+memory, and forwards everything else unchanged. Its peak memory is measured, so Linux only.
 
 python3 tests/test_lb.py      # needs only aiohttp: no GPU, vLLM or torch
 """
@@ -18,6 +18,11 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def peak_mb(pid):
+    with open(f"/proc/{pid}/status") as f:
+        return next(int(line.split()[1]) >> 10 for line in f if line.startswith("VmHWM"))
 
 
 async def check(key):
@@ -53,6 +58,13 @@ async def check(key):
                     return r.status, list(seen)
 
             chat = "/v1/chat/completions?x=1"
+            # A small body that unpacks to 300 MB is refused without unpacking it, with or without the key.
+            bomb = gzip.compress(b"x" * (300 << 20))
+            before = peak_mb(lb.pid)
+            for headers in ({}, AUTH):
+                assert await post(chat, bomb, **headers, **{"Content-Encoding": "gzip"}) == \
+                    ((401 if key and not headers else 415), [])
+            assert peak_mb(lb.pid) - before < 50, (before, peak_mb(lb.pid))
             for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": KEY}):
                 got = await post(chat, b"{}", **headers)
                 assert got == ((401, []) if key else (200, [(chat, headers.get("Authorization"), 2)])), got
@@ -60,6 +72,14 @@ async def check(key):
             packed = gzip.compress(b"x" * (1 << 20))
             assert await post(chat, packed, **AUTH, **{"Content-Encoding": "gzip"}) == (415, [])
             assert (await post(chat, b"x" * (65 << 20), **AUTH)) == (413, [])
+            twice = [*AUTH.items(), ("Content-Encoding", "identity"), ("Content-Encoding", "gzip")]
+            seen.clear()
+            async with s.post(url + chat, data=packed, headers=twice) as r:
+                assert (r.status, seen) == (415, [])
+            for path, method in (("/health", "POST"), (chat, "OPTIONS")):
+                seen.clear()
+                async with s.request(method, url + path, data=b"x" * 5000) as r:
+                    assert (r.status, len(seen)) == ((413, 0) if key else (200, 1)), (path, r.status)
             assert (await s.options(url + chat)).status == 200
     finally:
         lb.terminate()

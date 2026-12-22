@@ -2,9 +2,9 @@
 Least-outstanding-requests streaming proxy for data-parallel vLLM replicas (one per B70).
 Usage: python3 scripts/lb.py --port 8000 --backends http://127.0.0.1:8100,http://127.0.0.1:8101
 Listens on 127.0.0.1 unless --host says otherwise. With $VLLM_API_KEY set (serve.py does), a request without the key
-is refused before its body is read, except /health and CORS preflight; the replicas check the forwarded Authorization
-header again. Bodies are limited to 64 MB as sent, and compressed ones are refused: a small one could unpack to
-gigabytes here.
+is refused before its body is read; only /health and CORS preflight pass without it, and those may not carry a body. The
+replicas check the forwarded Authorization header again. Bodies are limited to 64 MB as sent, are never unpacked here (a
+small one could unpack to gigabytes), and compressed ones are refused.
 """
 import argparse
 import asyncio
@@ -22,13 +22,17 @@ def _digest(key: bytes) -> bytes:
     return hashlib.sha256(key).digest()
 
 
-def allowed(request, key_digest):
-    """The same rule as exl3xpu.require_key."""
-    if key_digest is None or request.method == "OPTIONS" or request.path == "/health":
+def has_key(request, key_digest):
+    if key_digest is None:
         return True
     scheme, _, key = request.headers.get("Authorization", "").partition(" ")
     return scheme.lower() == "bearer" and secrets.compare_digest(
         _digest(key.encode("utf-8", "surrogateescape")), key_digest)
+
+
+def is_open(request):
+    """What exl3xpu.require_key lets through without the key."""
+    return request.method == "OPTIONS" or request.path == "/health"
 
 
 def main():
@@ -57,9 +61,12 @@ def main():
         return resp
 
     async def proxy(request: web.Request):
-        if not allowed(request, key_digest):
-            return refused(401, "Unauthorized")
-        if request.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+        if not has_key(request, key_digest):
+            if not is_open(request):
+                return refused(401, "Unauthorized")
+            if request.can_read_body:
+                return refused(413, "A request body needs the API key")
+        if any(v.strip().lower() != "identity" for v in request.headers.getall("Content-Encoding", [])):
             return refused(415, "Compressed request bodies are not accepted")
         b = min(backends, key=lambda x: inflight[x])
         inflight[b] += 1
@@ -78,7 +85,8 @@ def main():
         finally:
             inflight[b] -= 1
 
-    app = web.Application(client_max_size=MAX_BODY)
+    # aiohttp would otherwise unpack a compressed body as it arrives, before proxy() can refuse it.
+    app = web.Application(client_max_size=MAX_BODY, handler_args={"auto_decompress": False})
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", proxy)
