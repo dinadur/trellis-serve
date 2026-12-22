@@ -122,7 +122,8 @@ docker run --rm --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro --shm-
   an API key (`-v $KEYFILE:/run/serve-api-key:ro -e SERVE_API_KEY_FILE=/run/serve-api-key`; clients send
   `Authorization: Bearer <key>`), or `--no-api-key` when the port is published only to the host's loopback as above.
   With `--network host`, pass `--host 127.0.0.1` instead. In `--dp` mode the replicas stay on 127.0.0.1 and only
-  the proxy listens on `--host`. With a key, every path except `/health` needs it, so give it to whatever scrapes
+  the proxy listens on `--host`; it takes request bodies up to 64 MB and no compressed ones. Without a key, web pages
+  cannot call the API from a browser unless `-- --allowed-origins '["http://localhost:3000"]'` names them. With a key, every path except `/health` needs it, so give it to whatever scrapes
   `/metrics` too, and vLLM no longer downloads media from URLs in a request (it would reach the host's own network);
   `data:` URLs still work, and `-- --allowed-media-domains example.com` allows named hosts. The pinned image above predates this and ignores `SERVE_API_KEY_FILE`, so keep
   its port published to 127.0.0.1.

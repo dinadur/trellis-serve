@@ -87,6 +87,10 @@ r = serve(VLLM_API_KEY=KEY)
 assert "--middleware" in r.stdout and KEY not in r.stdout
 r = serve()
 assert r.returncode == 0 and "--middleware" not in r.stdout and "none.invalid" not in r.stdout
+# Without a key, no web page may call the API from a browser; with one, the key decides.
+assert "--allowed-origins '[]'" in r.stdout
+assert "'[]'" not in serve("--", "--allowed-origins", '["http://localhost:3000"]').stdout
+assert "--allowed-origins" not in serve(VLLM_API_KEY=KEY).stdout
 assert serve("--host", "0.0.0.0").returncode
 
 serve_py = load("serve_py", "scripts", "serve.py")

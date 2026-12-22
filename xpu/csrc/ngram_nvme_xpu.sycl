@@ -107,6 +107,10 @@ public:
         : row_bytes_(row_bytes), nslots_(nslots), backend_((int) backend), threads_((int) threads), qd_((int) qd),
           max_run_(max_run), merge_gap_(merge_gap), cap_(cap)
     {
+        // A run holds at least one row, widened to whole 4096-byte pages, and a read fills one max_run buffer. A row that
+        // starts at a page's last byte needs the most.
+        if (row_bytes_ <= 0 || ((row_bytes_ + 8190) & ~(int64_t) 4095) > max_run_)
+            throw std::runtime_error("ngram_nvme: a table row does not fit the read buffer");
         for (size_t i = 0; i < row0.size(); ++i) ext_.push_back({row0[i], rows[i], file_off[i]});
         num_rows_ = ext_.back().row0 + ext_.back().rows;
         fd_ = open(path.c_str(), O_RDONLY | (backend_ == BUFFERED ? 0 : O_DIRECT));

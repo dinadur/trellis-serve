@@ -12,6 +12,8 @@ The API listens on 127.0.0.1 unless --host (or $SERVE_HOST) says otherwise. Any 
 read from --api-key-file (or the file named by $SERVE_API_KEY_FILE); clients then send "Authorization: Bearer <key>".
 The key is then required on every path except /health, /metrics included, and media is not fetched from URLs (data:
 URLs still work) unless --allowed-media-domains follows --.
+Without a key, web pages may not call the API from a browser unless --allowed-origins '["http://localhost:3000"]'
+follows --.
 --no-api-key serves another address without a key, for a container whose port is published only to the host's
 loopback (docker run -p 127.0.0.1:8000:8000). In --dp mode the replicas always listen on 127.0.0.1 behind lb.py.
 """
@@ -85,6 +87,10 @@ def vllm_argv(cfg, path, host, port, api_key, extra):
         argv += ["--middleware", KEY_MIDDLEWARE]
         if "--allowed-media-domains" not in map(flag_name, extra):
             argv += ["--allowed-media-domains", NO_MEDIA_DOMAIN]
+    elif "--allowed-origins" not in map(flag_name, extra):
+        # vLLM answers every web origin by default, so without a key any page open in a browser on this machine could
+        # use the model and read its answers.
+        argv += ["--allowed-origins", "[]"]
     if not os.path.isdir(path):
         argv += ["--revision", cfg["source"]["revision"]]
     for k, val in v.items():
@@ -177,7 +183,7 @@ def main():
     for i, gpu in enumerate(par["gpus"]):
         port = par["base_port"] + i
         # Replicas stay on loopback; lb.py is the only listener on --host. With a key, each replica checks it
-        # (lb.py forwards the Authorization header).
+        # again (lb.py checks it first and forwards the Authorization header).
         argv = vllm_argv(cfg, path, LOOPBACK, port, api_key, extra)
         if args.print:
             print(shown(gpu, argv, api_key))
@@ -190,7 +196,11 @@ def main():
     if args.print:
         print(shlex.join(lb))
         return
-    procs.append(subprocess.Popen(lb, stdout=open(os.path.join(args.log_dir, "lb.log"), "w"), stderr=subprocess.STDOUT))
+    lb_env = dict(os.environ)
+    lb_env.pop("VLLM_API_KEY", None)
+    if api_key:
+        lb_env["VLLM_API_KEY"] = api_key
+    procs.append(subprocess.Popen(lb, env=lb_env, stdout=open(os.path.join(args.log_dir, "lb.log"), "w"), stderr=subprocess.STDOUT))
 
     def stop(*_, code=0):
         for p in procs:
