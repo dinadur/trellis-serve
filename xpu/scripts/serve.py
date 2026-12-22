@@ -10,6 +10,8 @@ Launch vLLM on Intel XPU from a model config (models/<id>/model.yaml).
 
 The API listens on 127.0.0.1 unless --host (or $SERVE_HOST) says otherwise. Any other address needs an API key,
 read from --api-key-file (or the file named by $SERVE_API_KEY_FILE); clients then send "Authorization: Bearer <key>".
+The key is then required on every path except /health, /metrics included, and media is not fetched from URLs (data:
+URLs still work) unless --allowed-media-domains follows --.
 --no-api-key serves another address without a key, for a container whose port is published only to the host's
 loopback (docker run -p 127.0.0.1:8000:8000). In --dp mode the replicas always listen on 127.0.0.1 behind lb.py.
 """
@@ -21,6 +23,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOOPBACK = "127.0.0.1"
 # Set through serve.py's own options so the address and key checks below always apply.
 RESERVED = ("--host", "--api-key")
+KEY_MIDDLEWARE = "exl3xpu.require_key.RequireKey"
+# vLLM fetches image and video URLs from any host by default, this machine and its network included. The .invalid
+# top-level domain never resolves, so this allows none.
+NO_MEDIA_DOMAIN = "none.invalid"
 
 
 def load(path):
@@ -54,9 +60,14 @@ def is_loopback(host):
         return False                  # a hostname may resolve anywhere
 
 
+def flag_name(arg):
+    """The flag in a vllm argument; vllm accepts --api_key and --api-key=x for --api-key."""
+    return arg.split("=", 1)[0].replace("_", "-")
+
+
 def read_api_key(path):
     if not path:
-        return None
+        return os.environ.get("VLLM_API_KEY") or None         # vLLM would check only some paths against it
     with open(path) as f:
         key = f.read().strip()
     if not key:
@@ -69,11 +80,17 @@ def vllm_argv(cfg, path, host, port, api_key, extra):
     argv = ["vllm", "serve", path, "--served-model-name", cfg["served_model_name"],
             "--host", host, "--port", str(port)]
     if api_key:
-        argv += ["--api-key", api_key]
+        # vLLM's own check covers /v1, /v2 and /inference; the middleware covers every path. Both read the key from
+        # $VLLM_API_KEY (env_for).
+        argv += ["--middleware", KEY_MIDDLEWARE]
+        if "--allowed-media-domains" not in map(flag_name, extra):
+            argv += ["--allowed-media-domains", NO_MEDIA_DOMAIN]
     if not os.path.isdir(path):
         argv += ["--revision", cfg["source"]["revision"]]
     for k, val in v.items():
         flag = "--" + k.replace("_", "-")
+        if flag in RESERVED:
+            sys.exit(f"serve.py: set {flag} with serve.py's own option (--host, --api-key-file), not in the config")
         if val is None:
             continue                  # null in the config / --set k=null drops the flag
         if isinstance(val, bool):
@@ -86,12 +103,13 @@ def vllm_argv(cfg, path, host, port, api_key, extra):
     return argv + list(extra)
 
 
-def shown(argv):
+def shown(gpu, argv, api_key):
     """The command as printed: the API key is never echoed."""
-    return shlex.join("<api key>" if i and argv[i - 1] == "--api-key" else a for i, a in enumerate(argv))
+    key = "VLLM_API_KEY='<api key>' " if api_key else ""
+    return f"ZE_AFFINITY_MASK={gpu} {key}" + shlex.join(argv)
 
 
-def env_for(cfg, gpu):
+def env_for(cfg, gpu, api_key):
     env = dict(os.environ)
     mdir = cfg.get("_dir", "")
     for k, v in (cfg.get("env") or {}).items():
@@ -100,6 +118,8 @@ def env_for(cfg, gpu):
         else:
             env[k] = str(v).replace("{model_dir}", mdir)
     env["ZE_AFFINITY_MASK"] = str(gpu)
+    if api_key:
+        env["VLLM_API_KEY"] = api_key
     return env
 
 
@@ -123,8 +143,8 @@ def main():
     args, extra = ap.parse_known_args()
     extra = [e for e in extra if e != "--"]
     for e in extra:
-        if e.split("=", 1)[0] in RESERVED:
-            sys.exit(f"serve.py: pass {e.split('=', 1)[0]} as serve.py's own option (--host, --api-key-file), "
+        if flag_name(e) in RESERVED:
+            sys.exit(f"serve.py: pass {flag_name(e)} as serve.py's own option (--host, --api-key-file), "
                      "not after --")
     api_key = read_api_key(args.api_key_file)
     if not api_key and not args.no_api_key and not is_loopback(args.host):
@@ -147,9 +167,9 @@ def main():
         port = args.port or cfg.get("parallel", {}).get("base_port", 8100)
         argv = vllm_argv(cfg, path, args.host, port, api_key, extra)
         if args.print:
-            print(f"ZE_AFFINITY_MASK={args.gpu} " + shown(argv))
+            print(shown(args.gpu, argv, api_key))
             return
-        os.execvpe(argv[0], argv, env_for(cfg, args.gpu))
+        os.execvpe(argv[0], argv, env_for(cfg, args.gpu, api_key))
 
     par = cfg["parallel"]
     os.makedirs(args.log_dir, exist_ok=True)
@@ -160,10 +180,10 @@ def main():
         # (lb.py forwards the Authorization header).
         argv = vllm_argv(cfg, path, LOOPBACK, port, api_key, extra)
         if args.print:
-            print(f"ZE_AFFINITY_MASK={gpu} " + shown(argv))
+            print(shown(gpu, argv, api_key))
             continue
         log = open(os.path.join(args.log_dir, f"serve{gpu}.log"), "w")
-        procs.append(subprocess.Popen(argv, env=env_for(cfg, gpu), stdout=log, stderr=subprocess.STDOUT))
+        procs.append(subprocess.Popen(argv, env=env_for(cfg, gpu, api_key), stdout=log, stderr=subprocess.STDOUT))
         backends.append(f"http://{LOOPBACK}:{port}")
     lb = [sys.executable, os.path.join(ROOT, "scripts", "lb.py"), "--host", args.host, "--port", str(par["lb_port"]),
           "--backends", ",".join(backends or [f"http://{LOOPBACK}:{par['base_port'] + i}" for i in range(len(par["gpus"]))])]
