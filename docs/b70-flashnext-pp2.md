@@ -151,6 +151,10 @@ docker run -d --network host --ipc private --shm-size 16g --memory 32g --memory-
   --host 127.0.0.1 --port 8270
 ```
 
+`--network host` also opens torch's rendezvous port, which has no authentication, on every interface; `--host` does
+not change that. Let the host firewall admit only the ports you mean to serve. SGLang also answers every web origin, so
+add an API key if a browser runs on the same machine.
+
 `--memory 32g` keeps the n-gram row cache and the rest of the server from pushing a 64 GB host into swap. The
 indexer budget (fix 2) is on by default. Do not raise `EXL3_TORCH_MEM_FRACTION` to buy headroom: without a
 per-stage cap the caching allocator oversubscribed VRAM during long prefills and `xe` spilled buffers to system

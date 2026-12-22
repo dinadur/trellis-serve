@@ -1,15 +1,34 @@
 """
 Least-outstanding-requests streaming proxy for data-parallel vLLM replicas (one per B70).
 Usage: python3 scripts/lb.py --port 8000 --backends http://127.0.0.1:8100,http://127.0.0.1:8101
-Listens on 127.0.0.1 unless --host says otherwise. It does no authentication itself: it forwards the client's
-Authorization header, and the replicas check it when serve.py started them with an API key.
+Listens on 127.0.0.1 unless --host says otherwise. With $VLLM_API_KEY set (serve.py does), a request without the key
+is refused before its body is read, except /health and CORS preflight; the replicas check the forwarded Authorization
+header again. Bodies are limited to 64 MB as sent, and compressed ones are refused: a small one could unpack to
+gigabytes here.
 """
 import argparse
 import asyncio
+import hashlib
+import os
+import secrets
 import aiohttp
 from aiohttp import web
 
 HOP = {"host", "content-length", "transfer-encoding", "connection"}
+MAX_BODY = 64 << 20                   # 32 images per request still have to fit
+
+
+def _digest(key: bytes) -> bytes:
+    return hashlib.sha256(key).digest()
+
+
+def allowed(request, key_digest):
+    """The same rule as exl3xpu.require_key."""
+    if key_digest is None or request.method == "OPTIONS" or request.path == "/health":
+        return True
+    scheme, _, key = request.headers.get("Authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and secrets.compare_digest(
+        _digest(key.encode("utf-8", "surrogateescape")), key_digest)
 
 
 def main():
@@ -20,6 +39,8 @@ def main():
     args = ap.parse_args()
     backends = args.backends.split(",")
     inflight = {b: 0 for b in backends}
+    key = os.environ.get("VLLM_API_KEY")
+    key_digest = _digest(key.encode()) if key else None
     session: dict = {}
 
     async def on_startup(app):
@@ -29,7 +50,17 @@ def main():
     async def on_cleanup(app):
         await session["s"].close()
 
+    def refused(status, message):
+        # The body was not read, so the connection cannot be reused.
+        resp = web.json_response({"error": message}, status=status)
+        resp.force_close()
+        return resp
+
     async def proxy(request: web.Request):
+        if not allowed(request, key_digest):
+            return refused(401, "Unauthorized")
+        if request.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+            return refused(415, "Compressed request bodies are not accepted")
         b = min(backends, key=lambda x: inflight[x])
         inflight[b] += 1
         try:
@@ -47,7 +78,7 @@ def main():
         finally:
             inflight[b] -= 1
 
-    app = web.Application(client_max_size=1 << 30)
+    app = web.Application(client_max_size=MAX_BODY)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", proxy)
